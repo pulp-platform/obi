@@ -36,7 +36,9 @@ module obi_atop_resolver
     // supported if `aw_strb` is set correctly.
     parameter int unsigned       RiscvWordWidth            = 32,
     /// Number of outstanding transactions. Only relevant if downstream interface is cut
-    parameter int unsigned       NumTxns                   = 1
+    parameter int unsigned       NumTxns                   = 1,
+    /// Enables LR and SC only, AMOs will be handled by core CV32E40PX
+    parameter bit                LRSC_ONLY                 = 1'b1
 ) (
     input logic clk_i,
     input logic rst_ni,
@@ -47,12 +49,26 @@ module obi_atop_resolver
 
     output mgr_port_obi_req_t mgr_port_req_o,
     input  mgr_port_obi_rsp_t mgr_port_rsp_i
+
+    /*
+    ----- DESIGN NOTE -----
+    The following flag is 1'b1 for 1 clock cycle when a sc.w instruction has a successful outcome
+    (i.e. meets its reservation correctly). This flag might be useful to implement a retry-mechanism in case
+    an AMO/LR/SC instruction fails for some reason. The eventual implementation of said retry-mechanism
+    should be done in software: the hardware implementation of AMO/LR/SC instructions in the core
+    CV32E40PX is considered completed as it is now (30/11/2026).
+    Refer to the official RISC-V standard for the A extension for more info and details:
+    https://docs.riscv.org/reference/isa/v20260120/unpriv/a-st-ext.html
+    -----------------------
+    */
+
+    // output logic              sc_success_o
 );
 
   if (!SbrPortObiCfg.OptionalCfg.UseAtop) $fatal(1, "Atomics require atop to be enabled");
-  if (MgrPortObiCfg.OptionalCfg.UseAtop)
-    $fatal(1, "Filter requires atop to be disabled on manager port");
+  if (MgrPortObiCfg.OptionalCfg.UseAtop) $fatal(1, "Filter requires atop to be disabled on manager port");
   if (SbrPortObiCfg.Integrity || MgrPortObiCfg.Integrity) $error("Integrity not supported");
+  if (LRSC_ONLY && !LrScEnable) $fatal(1, "LRSC_ONLY requires LrScEnable to be enabled");
 
   logic meta_valid, meta_ready;
   logic rdata_valid, rdata_ready;
@@ -102,23 +118,52 @@ module obi_atop_resolver
       .empty_o(  /*Unused*/)
   );
 
-  // Store the metadata at handshake
+  // classification of atomic transaction
+  obi_atop_e atop_op;
+  logic      is_zaamo;
+  logic      is_lr;
+  logic      is_sc;
+
+  assign atop_op  = obi_atop_e'(sbr_port_req_i.a.a_optional.atop);
+  assign is_zaamo = atop_op inside {
+      AMOSWAP, AMOADD, AMOXOR, AMOAND, AMOOR, AMOMIN, AMOMAX, AMOMINU, AMOMAXU
+  };
+
+  // LRSC_ONLY=1: Zaamo read becomes LR, Zaamo write becomes SC
+  assign is_lr = (atop_op == ATOPLR) || (LRSC_ONLY && is_zaamo && !sbr_port_req_i.a.we);
+  assign is_sc = (atop_op == ATOPSC) || (LRSC_ONLY && is_zaamo &&  sbr_port_req_i.a.we);
+
+  // FIFO to allign SC outcome to memory response (every latency)
+  typedef struct packed {
+    logic is_sc;
+    logic sc_ok;
+  } sc_meta_t;
+
+  sc_meta_t sc_meta_in, sc_meta_out;
+  logic     sc_meta_valid;
+  logic     sc_successful_or_lr_d;
+
+  assign sc_meta_in = '{
+      is_sc: LrScEnable && is_sc,
+      sc_ok: sc_successful_or_lr_d
+  };
+
   stream_fifo #(
-      .T            (logic [SbrPortObiCfg.IdWidth-1:0]),
-      .DEPTH        (NumTxns),
-      .FALL_THROUGH (1'b0)
-  ) i_metadata_register (
+      .T           (sc_meta_t),
+      .DEPTH       (NumTxns + 1),
+      .FALL_THROUGH(1'b1)
+  ) i_sc_meta_fifo (
       .clk_i,
       .rst_ni,
-      .flush_i    ('0),
-      .testmode_i ('0),
-      .usage_o    (),
-      .valid_i (sbr_port_req_i.req && sbr_port_rsp_o.gnt),
-      .ready_o(meta_ready),
-      .data_i (sbr_port_req_i.a.aid),
-      .valid_o(meta_valid),
-      .ready_i(pop_resp),
-      .data_o (sbr_port_rsp_o.r.rid)
+      .flush_i   ('0),
+      .testmode_i('0),
+      .usage_o   (),
+      .valid_i   (sbr_port_req_i.req && sbr_port_rsp_o.gnt),
+      .ready_o   (),
+      .data_i    (sc_meta_in),
+      .valid_o   (sc_meta_valid),
+      .ready_i   (~last_amo_wb & rsp_happening),
+      .data_o    (sc_meta_out)
   );
 
   // Store response if it's not accepted immediately
@@ -127,9 +172,6 @@ module obi_atop_resolver
 
   assign rdata_ready = !rdata_full;
   assign rdata_valid = !rdata_empty;
-
-  logic sc_successful_or_lr_d, sc_successful_or_lr_q;
-  logic sc_q;
 
   typedef struct packed {
     logic [SbrPortObiCfg.DataWidth-1:0] data;
@@ -140,9 +182,9 @@ module obi_atop_resolver
   out_buffer_t out_buf_fifo_in, out_buf_fifo_out;
 
   assign out_buf_fifo_in = '{
-          data: out_rdata,
-          err: mgr_port_rsp_i.r.err,
-          exokay: sc_successful_or_lr_q,
+          data:     out_rdata,
+          err:      mgr_port_rsp_i.r.err,
+          exokay:   sc_meta_out.sc_ok,
           optional: mgr_port_rsp_i.r.r_optional
       };
 
@@ -178,14 +220,13 @@ module obi_atop_resolver
       .pop_i  (pop_resp)
   );
 
-  // In case of a SC we must forward SC result from the cycle earlier.
-  assign out_rdata = (sc_q && LrScEnable) ? $unsigned(
-      !sc_successful_or_lr_q
-  ) : mgr_port_rsp_i.r.rdata;
+  // wit every SC (including Zaamo stores with LRSC_ONLY=1) return 0=OK, 1=FAIL
+  assign out_rdata = (sc_meta_valid && sc_meta_out.is_sc) ? $unsigned(!sc_meta_out.sc_ok)
+                                                          : mgr_port_rsp_i.r.rdata;
 
   // Ready to output data if both meta and read data
   // are available (the read data will always be last)
-  assign sbr_port_rsp_o.rvalid = meta_valid & rdata_valid & ~amo_wb;
+  assign sbr_port_rsp_o.rvalid = sc_meta_valid & rdata_valid & ~amo_wb;
   // Only pop the data from the registers once both registers are ready
   if (SbrPortObiCfg.UseRReady) begin : gen_pop_rready
     assign pop_resp = sbr_port_rsp_o.rvalid & sbr_port_req_i.rready;
@@ -194,7 +235,7 @@ module obi_atop_resolver
   end
 
   // Buffer amo_wb signal to ensure wb rdata is not used
-  `FF(last_amo_wb, amo_wb, 1'b0, clk_i, rst_ni);
+  `FF(last_amo_wb, amo_wb, 1'b0); // implicit: clk_i, rst_ni
 
   // ----------------
   // LR/SC
@@ -219,13 +260,7 @@ module obi_atop_resolver
     } reservation_t;
     reservation_t reservation_d, reservation_q;
 
-    `FF(sc_successful_or_lr_q, sc_successful_or_lr_d, 1'b0, clk_i, rst_ni);
-    `FF(reservation_q, reservation_d, 1'b0, clk_i, rst_ni);
-    `FF(sc_q,
-        sbr_port_req_i.req &
-              sbr_port_rsp_o.gnt &
-              (obi_atop_e'(sbr_port_req_i.a.a_optional.atop) == ATOPSC),
-        1'b0, clk_i, rst_ni);
+    `FF(reservation_q, reservation_d, 1'b0); // implicit: clk_i, rst_ni
 
     always_comb begin
       unique_requester_id = sbr_port_req_i.a.aid;
@@ -234,45 +269,40 @@ module obi_atop_resolver
       sc_successful_or_lr_d = 1'b0;
       // new valid transaction
       if (sbr_port_req_i.req && sbr_port_rsp_o.gnt) begin
-
-        // An SC can only pair with the most recent LR in program order.
-        // Place a reservation on the address if there isn't already a valid reservation.
-        // We prevent a live-lock by don't throwing away the reservation of a hart unless
-        // it makes a new reservation in program order or issues any SC.
-        if (obi_atop_e'(sbr_port_req_i.a.a_optional.atop) == ATOPLR &&
-            (!reservation_q.valid || reservation_q.requester == unique_requester_id)) begin
-          reservation_d.valid = 1'b1;
-          reservation_d.addr = sbr_port_req_i.a.addr;
+        // acquisition of reservation (explicit LR or Zaamo load with LRSC_ONLY=1)
+        if (is_lr && (!reservation_q.valid || reservation_q.requester == unique_requester_id)) begin
+          reservation_d.valid     = 1'b1;
+          reservation_d.addr      = sbr_port_req_i.a.addr;
           reservation_d.requester = unique_requester_id;
-          sc_successful_or_lr_d = 1'b1;
+          sc_successful_or_lr_d   = 1'b1;
         end
 
-        // An SC may succeed only if no store from another hart (or other device) to
-        // the reservation set can be observed to have occurred between
-        // the LR and the SC, and if there is no other SC between the
-        // LR and itself in program order.
-
-        // check whether another requester has made a write attempt
+        // invalidation if another requester writes on the same word [AddrWidth-1:2]
         if ((unique_requester_id != reservation_q.requester) &&
-            (sbr_port_req_i.a.addr == reservation_q.addr) &&
-            (!((obi_atop_e'(sbr_port_req_i.a.a_optional.atop) inside {ATOPLR, ATOPSC}) ||
-               !sbr_port_req_i.a.a_optional.atop[5]) || sbr_port_req_i.a.we)) begin
+            (sbr_port_req_i.a.addr[SbrPortObiCfg.AddrWidth-1:2] ==
+             reservation_q.addr[SbrPortObiCfg.AddrWidth-1:2]) &&
+            (!((atop_op inside {ATOPLR, ATOPSC}) || !atop_op[5]) || sbr_port_req_i.a.we)) begin
           reservation_d.valid = 1'b0;
         end
 
-        // An SC from the same hart clears any pending reservation.
-        if (reservation_q.valid && obi_atop_e'(sbr_port_req_i.a.a_optional.atop) == ATOPSC
-            && reservation_q.requester == unique_requester_id) begin
+        // verification and release of reservation (explicit SC or Zaamo store with LRSC_ONLY=1)
+        if (reservation_q.valid && is_sc && (reservation_q.requester == unique_requester_id)) begin
           reservation_d.valid   = 1'b0;
-          sc_successful_or_lr_d = (reservation_q.addr == sbr_port_req_i.a.addr);
+          sc_successful_or_lr_d = (reservation_q.addr[SbrPortObiCfg.AddrWidth-1:2] ==
+                                   sbr_port_req_i.a.addr[SbrPortObiCfg.AddrWidth-1:2]);
         end
       end
     end  // always_comb
   end else begin : gen_disable_lrcs
-    assign sc_q = 1'b0;
     assign sc_successful_or_lr_d = 1'b0;
-    assign sc_successful_or_lr_q = 1'b0;
   end
+
+  // logic sc_success_d, sc_success_q;
+
+  // assign sc_success_d = LrScEnable && is_sc && sc_successful_or_lr_d;
+  // `FF(sc_success_q, sc_success_d, 1'b0) // implicit: clk_i, rst_ni
+
+  // assign sc_success_o = sc_success_q;
 
   // ----------------
   // Atomics
@@ -348,68 +378,64 @@ module obi_atop_resolver
 
   always_comb begin
     // feed-through
-    sbr_port_rsp_o.gnt = rdata_ready & mgr_port_rsp_i.gnt & amo_available;
-    mgr_port_req_o.req = sbr_port_req_i.req & rdata_ready & amo_available;
-    mgr_port_req_o.a.addr = sbr_port_req_i.a.addr;
-    mgr_port_req_o.a.we         = obi_atop_e'(sbr_port_req_i.a.a_optional.atop) != ATOPSC ?
-                                  sbr_port_req_i.a.we : sc_successful_or_lr_d;
-    mgr_port_req_o.a.wdata = sbr_port_req_i.a.wdata;
-    mgr_port_req_o.a.be = sbr_port_req_i.a.be;
-    mgr_port_req_o.a.aid = sbr_port_req_i.a.aid;
+    sbr_port_rsp_o.gnt          = rdata_ready & mgr_port_rsp_i.gnt & amo_available;
+    mgr_port_req_o.req          = sbr_port_req_i.req & rdata_ready & amo_available;
+    mgr_port_req_o.a.addr       = sbr_port_req_i.a.addr;
+    mgr_port_req_o.a.we         = !is_sc ? sbr_port_req_i.a.we : sc_successful_or_lr_d;
+    mgr_port_req_o.a.wdata      = sbr_port_req_i.a.wdata;
+    mgr_port_req_o.a.be         = sbr_port_req_i.a.be;
+    mgr_port_req_o.a.aid        = sbr_port_req_i.a.aid;
     mgr_port_req_o.a.a_optional = a_optional;
 
-    state_d = state_q;
+    state_d  = state_q;
     load_amo = 1'b0;
-    amo_wb = last_amo_wb & ~rsp_happening;
+    amo_wb   = last_amo_wb & ~rsp_happening;
     amo_op_d = amo_op_q;
 
-    unique case (state_q)
-      Idle: begin
-        if (sbr_port_req_i.req &
-            sbr_port_rsp_o.gnt &
-            !((obi_atop_e'(sbr_port_req_i.a.a_optional.atop) inside {ATOPLR, ATOPSC}) ||
-              !sbr_port_req_i.a.a_optional.atop[5])) begin
-          load_amo = 1'b1;
-          amo_op_d = obi_atop_e'(sbr_port_req_i.a.a_optional.atop);
-          state_d  = DoAMO;
-          if (obi_atop_e'(sbr_port_req_i.a.a_optional.atop) inside {AMOSWAP, AMOADD, AMOXOR,
-                                                                    AMOAND, AMOOR, AMOMIN, AMOMAX,
-                                                                    AMOMINU, AMOMAXU}) begin
-            mgr_port_req_o.a.we = 1'b0;
+    if (!LRSC_ONLY) begin
+      unique case (state_q)
+        Idle: begin
+          if (sbr_port_req_i.req &
+              sbr_port_rsp_o.gnt &
+              !((atop_op inside {ATOPLR, ATOPSC}) || !atop_op[5])) begin
+            load_amo = 1'b1;
+            amo_op_d = atop_op;
+            state_d  = DoAMO;
+            if (is_zaamo) begin
+              mgr_port_req_o.a.we = 1'b0;
+            end
           end
         end
-
-      end
-      DoAMO, WriteBackAMO: begin
-        sbr_port_rsp_o.gnt = 1'b0;
-        mgr_port_req_o.req = 1'b0;
-        if (amo_last && rsp_happening) begin
-          if (mgr_port_rsp_i.gnt) begin
-            state_d = (RegisterAmo && state_q != WriteBackAMO) ? WriteBackAMO : Idle;
-          end
-          // Commit AMO
-          amo_op_d = ATOPNONE;
-          amo_wb                = 1'b1;
-          mgr_port_req_o.req    = 1'b1;
-          mgr_port_req_o.a.we   = 1'b1;
-          mgr_port_req_o.a.addr = addr_q;
-          mgr_port_req_o.a.aid  = aid_q;
-          mgr_port_req_o.a.be   = '0;
-          // serve from register if we cut the path
-          if (RegisterAmo) begin
-            mgr_port_req_o.req = (state_q == WriteBackAMO);
-            mgr_port_req_o.a.wdata = amo_result_q;
-            mgr_port_req_o.a.be = {RiscvWordWidth/8{1'b1}} <<
-            (amo_operand_addr_q * RiscvWordWidth/8);
-          end else begin
-            mgr_port_req_o.a.wdata = amo_result;
-            mgr_port_req_o.a.be = {RiscvWordWidth/8{1'b1}} <<
-            (amo_operand_addr * RiscvWordWidth/8);
+        DoAMO, WriteBackAMO: begin
+          sbr_port_rsp_o.gnt = 1'b0;
+          mgr_port_req_o.req = 1'b0;
+          if (amo_last && rsp_happening) begin
+            if (mgr_port_rsp_i.gnt) begin
+              state_d = (RegisterAmo && state_q != WriteBackAMO) ? WriteBackAMO : Idle;
+            end
+            // Commit AMO
+            amo_op_d              = ATOPNONE;
+            amo_wb                = 1'b1;
+            mgr_port_req_o.req    = 1'b1;
+            mgr_port_req_o.a.we   = 1'b1;
+            mgr_port_req_o.a.addr = addr_q;
+            mgr_port_req_o.a.aid  = aid_q;
+            mgr_port_req_o.a.be   = '0;
+            if (RegisterAmo) begin
+              mgr_port_req_o.req     = (state_q == WriteBackAMO);
+              mgr_port_req_o.a.wdata = amo_result_q;
+              mgr_port_req_o.a.be    = {RiscvWordWidth/8{1'b1}} <<
+                                       (amo_operand_addr_q * RiscvWordWidth/8);
+            end else begin
+              mgr_port_req_o.a.wdata = amo_result;
+              mgr_port_req_o.a.be    = {RiscvWordWidth/8{1'b1}} <<
+                                       (amo_operand_addr * RiscvWordWidth/8);
+            end
           end
         end
-      end
-      default:;
-    endcase
+        default: ;
+      endcase
+    end
   end
 
   if (RegisterAmo) begin : gen_amo_slice
@@ -463,11 +489,11 @@ module obi_atop_resolver
   logic [RiscvWordWidth+1:0] adder_sum;
   logic [RiscvWordWidth:0] adder_operand_a, adder_operand_b;
 
-  `FFL(amo_operand_a_q, mgr_port_rsp_i.r.rdata, mgr_port_rsp_i.rvalid, '0, clk_i, rst_ni)
+  `FFL(amo_operand_a_q, mgr_port_rsp_i.r.rdata, mgr_port_rsp_i.rvalid, '0) // implicit: clk_i, rst_ni
   assign amo_operand_a = mgr_port_rsp_i.rvalid ? mgr_port_rsp_i.r.rdata : amo_operand_a_q;
   assign adder_sum = adder_operand_a + adder_operand_b;
 
-  /* verilator lint_off WIDTH */
+  // verilator lint_off WIDTH
   always_comb begin : amo_alu
 
     adder_operand_a = $signed(amo_operand_a[amo_operand_addr]);
