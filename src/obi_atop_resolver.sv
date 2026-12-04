@@ -5,7 +5,7 @@
 // Author: Samuel Riedel <sriedel@iis.ee.ethz.ch>
 // Author: Michael Rogenmoser <michaero@iis.ee.ethz.ch>
 
-`include "common_cells/registers.svh"
+`include "../vendor/pulp_platform_common_cells/include/common_cells/registers.svh"
 
 /// Handles atomics. Hence, it needs to be instantiated in front of a memory region over which the
 /// bus has exclusive access.
@@ -38,7 +38,10 @@ module obi_atop_resolver
     /// Number of outstanding transactions. Only relevant if downstream interface is cut
     parameter int unsigned       NumTxns                   = 1,
     /// Enables LR and SC only, AMOs will be handled by core CV32E40PX
-    parameter bit                LRSC_ONLY                 = 1'b1
+    parameter bit                LRSC_ONLY                 = 1'b1,
+    /// OBI aid assigned to core CV32E40PX, necessary for Zawrs
+    // parameter int unsigned       NumCores = 1,
+    parameter logic [SbrPortObiCfg.IdWidth-1:0] CoreAid    = '0
 ) (
     input logic clk_i,
     input logic rst_ni,
@@ -48,7 +51,10 @@ module obi_atop_resolver
     output sbr_port_obi_rsp_t sbr_port_rsp_o,
 
     output mgr_port_obi_req_t mgr_port_req_o,
-    input  mgr_port_obi_rsp_t mgr_port_rsp_i
+    input  mgr_port_obi_rsp_t mgr_port_rsp_i,
+
+    // TODO: this signal cannot be incorporated in the OBI bus, check its routing upon system integration
+    output logic rsv_valid_o  // Zawrs: must flag to core the reservation status
 
     /*
     ----- DESIGN NOTE -----
@@ -293,8 +299,12 @@ module obi_atop_resolver
         end
       end
     end  // always_comb
+
+    // rsv_valid_o = 1'b1 only if active and acquired by core (aid == CoreAid)
+    assign rsv_valid_o = reservation_q.valid && (reservation_q.requester == CoreAid);
   end else begin : gen_disable_lrcs
     assign sc_successful_or_lr_d = 1'b0;
+    assign rsv_valid_o           = 1'b0;
   end
 
   // logic sc_success_d, sc_success_q;
