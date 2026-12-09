@@ -5,7 +5,7 @@
 // Author: Samuel Riedel <sriedel@iis.ee.ethz.ch>
 // Author: Michael Rogenmoser <michaero@iis.ee.ethz.ch>
 
-`include "../vendor/pulp_platform_common_cells/include/common_cells/registers.svh"
+`include "common_cells/registers.svh"
 
 /// Handles atomics. Hence, it needs to be instantiated in front of a memory region over which the
 /// bus has exclusive access.
