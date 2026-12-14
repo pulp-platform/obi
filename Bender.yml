@@ -10,7 +10,7 @@ package:
 dependencies:
   common_cells: { git: "https://github.com/pulp-platform/common_cells.git", version: 1.38.0 }
   common_verification: { git: "https://github.com/pulp-platform/common_verification.git", version: 0.2.3 }
-  redundancy_cells: { git: "https://github.com/pulp-platform/redundancy_cells.git", rev: 766e376b7ddb70e744740e703a371f7fe7cc3e74, target: relOBI }
+  redundancy_cells: { git: "https://github.com/pulp-platform/redundancy_cells.git", rev: dora, target: relOBI } # as the other dependencies of dora
 
 export_include_dirs:
   - include
@@ -33,13 +33,18 @@ sources:
   # Level 4
   - src/obi_isolate.sv
   - src/obi_xbar.sv
-  - target: obi_test
+  # Verification IP, also for testbenches of other packages: obi_vip gives only these, without
+  # the testbenches of this repository (they include this repository's Z01X strobe under
+  # TARGET_ZOIX)
+  - target: any(obi_test, obi_vip)
     files:
       - src/test/obi_asserter.sv
       - src/test/obi_test.sv
       - src/test/obi_sim_mem.sv
-      - src/test/tb_obi_xbar.sv
       - src/test/atop_golden_mem_pkg.sv
+  - target: obi_test
+    files:
+      - src/test/tb_obi_xbar.sv
       - src/test/tb_obi_atop_resolver.sv
 
   # Level 1
