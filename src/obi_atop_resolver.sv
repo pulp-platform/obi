@@ -129,6 +129,7 @@ module obi_atop_resolver
   assign rdata_valid = !rdata_empty;
 
   logic sc_successful_or_lr_d, sc_successful_or_lr_q;
+  logic sc_would_succeed;
   logic sc_q;
 
   typedef struct packed {
@@ -268,7 +269,11 @@ module obi_atop_resolver
         end
       end
     end  // always_comb
+    assign sc_would_succeed = reservation_q.valid &&
+                              reservation_q.requester == sbr_port_req_i.a.aid &&
+                              reservation_q.addr == sbr_port_req_i.a.addr;
   end else begin : gen_disable_lrcs
+    assign sc_would_succeed = 1'b0;
     assign sc_q = 1'b0;
     assign sc_successful_or_lr_d = 1'b0;
     assign sc_successful_or_lr_q = 1'b0;
@@ -352,7 +357,7 @@ module obi_atop_resolver
     mgr_port_req_o.req = sbr_port_req_i.req & rdata_ready & amo_available;
     mgr_port_req_o.a.addr = sbr_port_req_i.a.addr;
     mgr_port_req_o.a.we         = obi_atop_e'(sbr_port_req_i.a.a_optional.atop) != ATOPSC ?
-                                  sbr_port_req_i.a.we : sc_successful_or_lr_d;
+                                  sbr_port_req_i.a.we : sc_would_succeed;
     mgr_port_req_o.a.wdata = sbr_port_req_i.a.wdata;
     mgr_port_req_o.a.be = sbr_port_req_i.a.be;
     mgr_port_req_o.a.aid = sbr_port_req_i.a.aid;
@@ -365,6 +370,12 @@ module obi_atop_resolver
 
     unique case (state_q)
       Idle: begin
+        if (sbr_port_req_i.req &&
+            obi_atop_e'(sbr_port_req_i.a.a_optional.atop) inside {AMOSWAP, AMOADD, AMOXOR, AMOAND,
+                                                                  AMOOR, AMOMIN, AMOMAX, AMOMINU,
+                                                                  AMOMAXU}) begin
+          mgr_port_req_o.a.we = 1'b0;
+        end
         if (sbr_port_req_i.req &
             sbr_port_rsp_o.gnt &
             !((obi_atop_e'(sbr_port_req_i.a.a_optional.atop) inside {ATOPLR, ATOPSC}) ||
@@ -372,24 +383,20 @@ module obi_atop_resolver
           load_amo = 1'b1;
           amo_op_d = obi_atop_e'(sbr_port_req_i.a.a_optional.atop);
           state_d  = DoAMO;
-          if (obi_atop_e'(sbr_port_req_i.a.a_optional.atop) inside {AMOSWAP, AMOADD, AMOXOR,
-                                                                    AMOAND, AMOOR, AMOMIN, AMOMAX,
-                                                                    AMOMINU, AMOMAXU}) begin
-            mgr_port_req_o.a.we = 1'b0;
-          end
         end
       end
       DoAMO: begin
         sbr_port_rsp_o.gnt = 1'b0;
         mgr_port_req_o.req = 1'b0;
         if (amo_last && rsp_happening) begin
-          if (mgr_port_rsp_i.gnt || RegisterAmo) begin
-            state_d = RegisterAmo ? WriteBackAMO : Idle;
-          end
+          state_d = WriteBackAMO;
           // Commit AMO (only if RegisterAmo=0)
           if (!RegisterAmo) begin
-            amo_op_d = ATOPNONE;
-            amo_wb                = 1'b1;
+            if (mgr_port_rsp_i.gnt) begin
+              state_d  = Idle;
+              amo_op_d = ATOPNONE;
+              amo_wb   = 1'b1;
+            end
             mgr_port_req_o.req    = 1'b1;
             mgr_port_req_o.a.we   = 1'b1;
             mgr_port_req_o.a.addr = addr_q;
@@ -424,8 +431,8 @@ module obi_atop_resolver
     `FFLNR(amo_result_q, amo_result, (state_q == DoAMO), clk_i)
     `FFLNR(amo_operand_addr_q, amo_operand_addr, (state_q == DoAMO), clk_i)
   end else begin : gen_amo_slice
-    assign amo_result_q = '0;
-    assign amo_operand_addr_q = '0;
+    assign amo_result_q = amo_result;
+    assign amo_operand_addr_q = amo_operand_addr;
   end
 
   credit_counter #(
