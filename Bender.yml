@@ -67,6 +67,7 @@ sources:
   - src/relobi_err_sbr.sv
   - src/relobi_mux.sv
   - src/relobi_sram_shim.sv
+  - src/relobi_tmr_decoder.sv
   # Level 5
   - src/relobi_isolate.sv
   - src/relobi_xbar.sv
@@ -80,3 +81,4 @@ sources:
       - target: not(ZOIX)
         files:
           - src/test/tb_relobi_xbar.sv
+      - src/test/tb_relobi_tmr_decoder.sv
