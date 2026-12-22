@@ -53,7 +53,7 @@ module obi_demux #(
     sbr_port_gnt = 1'b0;
 
     if (!overflow) begin
-      // R-21.1: request routing must not depend on this cycle's rvalid.
+      // R-24: request routing must not depend on this cycle's rvalid.
       // Switch destinations only after all old responses have retired.
       if (sbr_port_select_i == select_q || in_flight == '0) begin
         mgr_reqs[sbr_port_select_i]    = sbr_port_req_i.req;
