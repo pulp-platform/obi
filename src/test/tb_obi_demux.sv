@@ -137,6 +137,51 @@ module tb_obi_demux_case #(
     if (!sub_rsp.rvalid || sub_rsp.r.rdata != 32'hface)
       $fatal(1, "Second outstanding response was not routed back");
     tick();
+    mgr_rsp[1].rvalid = 0;
+
+    // Switch back to port 0 once port 1 has drained.
+    select = 0;
+    sub_req.req = 1;
+    sub_req.a.addr = 32'h3000;
+    #1;
+    if (!mgr_req[0].req || !sub_rsp.gnt || mgr_req[1].req || mgr_req[0].a.addr != 32'h3000)
+      $fatal(1, "Switch back to port 0 failed");
+    tick();
+
+    // Fill up to NumMaxTrans outstanding requests, then the next one stalls.
+    for (int i = 1; i < 4; i++) begin
+      #1;
+      if (!sub_rsp.gnt)
+        $fatal(1, "Request %0d stalled before NumMaxTrans", i);
+      tick();
+    end
+    #1;
+    if (mgr_req[0].req || sub_rsp.gnt)
+      $fatal(1, "Request beyond NumMaxTrans was not stalled");
+
+    // Retire one response, with backpressure if rready is used.
+    mgr_rsp[0].rvalid = 1;
+    mgr_rsp[0].r.rdata = 32'h5555;
+    if (UseRReady) begin
+      sub_req.rready = 0;
+      #1;
+      if (mgr_req[0].rready || mgr_req[1].rready)
+        $fatal(1, "rready was not forwarded to the manager ports");
+      tick();
+      #1;
+      if (sub_rsp.gnt || !sub_rsp.rvalid || sub_rsp.r.rdata != 32'h5555)
+        $fatal(1, "A stalled port 0 response retired early");
+      sub_req.rready = 1;
+    end
+    #1;
+    if (!sub_rsp.rvalid || sub_rsp.r.rdata != 32'h5555)
+      $fatal(1, "Port 0 response was not routed back");
+    tick();
+    mgr_rsp[0].rvalid = 0;
+    #1;
+    if (!mgr_req[0].req || !sub_rsp.gnt)
+      $fatal(1, "Requests did not resume after a response retired");
+    tick();
     done_o = 1;
   end
 endmodule
