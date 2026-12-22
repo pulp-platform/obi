@@ -2,6 +2,8 @@
 // Solderpad Hardware License, Version 0.51, see LICENSE for details.
 // SPDX-License-Identifier: SHL-0.51
 
+`include "obi/typedef.svh"
+
 module tb_obi_demux;
   bit no_rready_done, rready_done;
   tb_obi_demux_case #(.UseRReady(1'b0)) no_rready (.done_o(no_rready_done));
@@ -19,24 +21,24 @@ module tb_obi_demux_case #(
 ) (
   output bit done_o
 );
+  timeunit 1ns;
+  timeprecision 1ps;
+
+  localparam time CyclTime = 10ns;
+  localparam time ApplTime = 2ns;
+
   function automatic obi_pkg::obi_cfg_t cfg();
     obi_pkg::obi_cfg_t c = obi_pkg::ObiDefaultConfig;
     c.UseRReady = UseRReady;
     return c;
   endfunction
 
-  typedef struct packed {
-    logic req;
-    logic [31:0] a;
-    logic rready;
-  } req_t;
-  typedef struct packed {
-    logic gnt;
-    logic rvalid;
-    logic [31:0] r;
-  } rsp_t;
+  localparam obi_pkg::obi_cfg_t ObiCfg = cfg();
+  `OBI_TYPEDEF_ALL(obi, ObiCfg)
+  typedef obi_req_t req_t;
+  typedef obi_rsp_t rsp_t;
 
-  bit clk, rst_n, select;
+  logic clk, rst_n, select;
   req_t sub_req;
   rsp_t sub_rsp;
   req_t [1:0] mgr_req;
@@ -58,18 +60,27 @@ module tb_obi_demux_case #(
     .mgr_ports_rsp_i(mgr_rsp)
   );
 
+  clk_rst_gen #(
+    .ClkPeriod   (CyclTime),
+    .RstClkCycles(1)
+  ) i_clk_rst_gen (
+    .clk_o (clk),
+    .rst_no(rst_n)
+  );
+
   task automatic tick();
-    #5 clk = 1;
-    #5 clk = 0;
+    @(posedge clk);
+    #ApplTime;
   endtask
 
   initial begin
     sub_req = '0;
     mgr_rsp = '0;
+    select = '0;
+    @(posedge rst_n);
     tick();
-    rst_n = 1;
     sub_req.req = 1;
-    sub_req.a = 32'h1000;
+    sub_req.a.addr = 32'h1000;
     sub_req.rready = 1;
     mgr_rsp[0].gnt = 1;
     mgr_rsp[1].gnt = 1;
@@ -79,24 +90,24 @@ module tb_obi_demux_case #(
     tick();
 
     select = 1;
-    sub_req.a = 32'h2000;
+    sub_req.a.addr = 32'h2000;
     #1;
     if (mgr_req[1].req || sub_rsp.gnt)
       $fatal(1, "Port 1 forwarded before the old response");
     if (UseRReady) begin
       sub_req.rready = 0;
       mgr_rsp[0].rvalid = 1;
-      mgr_rsp[0].r = 32'h1234;
+      mgr_rsp[0].r.rdata = 32'h1234;
       tick();
-      if (mgr_req[1].req || !sub_rsp.rvalid || sub_rsp.r != 32'h1234)
+      if (mgr_req[1].req || !sub_rsp.rvalid || sub_rsp.r.rdata != 32'h1234)
         $fatal(1, "A stalled response lost its original port");
       sub_req.rready = 1;
     end else begin
       mgr_rsp[0].rvalid = 1;
-      mgr_rsp[0].r = 32'h1234;
+      mgr_rsp[0].r.rdata = 32'h1234;
     end
 
-    // R-21.1: a transition on rvalid must not forward a different
+    // R-24: a transition on rvalid must not forward a different
     // destination's request before the retirement edge.
     #1;
     if (mgr_req[1].req || sub_rsp.gnt || !sub_rsp.rvalid)
@@ -104,26 +115,26 @@ module tb_obi_demux_case #(
     tick();
     mgr_rsp[0].rvalid = 0;
     #1;
-    if (!mgr_req[1].req || !sub_rsp.gnt || mgr_req[1].a != 32'h2000)
+    if (!mgr_req[1].req || !sub_rsp.gnt || mgr_req[1].a.addr != 32'h2000)
       $fatal(1, "Port 1 did not open after the old response retired");
     tick();
 
     // Back-to-back requests to the same destination remain possible.
-    sub_req.a = 32'h2004;
+    sub_req.a.addr = 32'h2004;
     #1;
-    if (!mgr_req[1].req || !sub_rsp.gnt || mgr_req[1].a != 32'h2004)
+    if (!mgr_req[1].req || !sub_rsp.gnt || mgr_req[1].a.addr != 32'h2004)
       $fatal(1, "Same-destination request was unnecessarily stalled");
     tick();
     sub_req.req = 0;
     mgr_rsp[1].rvalid = 1;
-    mgr_rsp[1].r = 32'habcd;
+    mgr_rsp[1].r.rdata = 32'habcd;
     #1;
-    if (!sub_rsp.rvalid || sub_rsp.r != 32'habcd)
+    if (!sub_rsp.rvalid || sub_rsp.r.rdata != 32'habcd)
       $fatal(1, "Port 1 response was not routed back");
     tick();
-    mgr_rsp[1].r = 32'hface;
+    mgr_rsp[1].r.rdata = 32'hface;
     #1;
-    if (!sub_rsp.rvalid || sub_rsp.r != 32'hface)
+    if (!sub_rsp.rvalid || sub_rsp.r.rdata != 32'hface)
       $fatal(1, "Second outstanding response was not routed back");
     tick();
     done_o = 1;
