@@ -32,7 +32,7 @@ module tb_obi_xbar;
 
   localparam obi_pkg::obi_cfg_t MgrConfig = '{
     UseRReady:      1'b1,
-    CombGnt:        1'b0,
+    CombGnt:        1'b1,
     AddrWidth: AddrWidth,
     DataWidth: DataWidth,
     IdWidth:  MgrIdWidth,

@@ -30,6 +30,7 @@ module tb_obi_demux_case #(
   function automatic obi_pkg::obi_cfg_t cfg();
     obi_pkg::obi_cfg_t c = obi_pkg::ObiDefaultConfig;
     c.UseRReady = UseRReady;
+    c.CombGnt = 1'b1;
     return c;
   endfunction
 

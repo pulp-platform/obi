@@ -33,6 +33,11 @@ module obi_demux #(
     $fatal(1, "unimplemented");
   end
 
+  // The subordinate port's gnt is passed through combinationally from the manager ports.
+  if (!ObiCfg.CombGnt) begin : gen_comb_gnt_warning
+    $warning("obi_demux: gnt depends combinationally on its inputs, set ObiCfg.CombGnt (R-23).");
+  end
+
   // stall requests to ensure in-order behavior (could be handled differently with rready)
   localparam int unsigned CounterWidth = cf_math_pkg::idx_width(NumMaxTrans);
 
