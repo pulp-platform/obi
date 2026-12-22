@@ -10,7 +10,7 @@ VLOGAN ?= vlogan
 BENDER_TARGETS := -t obi_test
 BENDER_TARGETS += -t relOBI
 
-AVAILABLE_TESTBENCHES = tb_obi_xbar tb_obi_atop_resolver tb_relobi_xbar
+AVAILABLE_TESTBENCHES = tb_obi_xbar tb_obi_atop_resolver tb_relobi_xbar tb_relobi_tmr_decoder
 
 TBS_VSIM = $(addsuffix _vsim, $(AVAILABLE_TESTBENCHES))
 TBS_VCS = $(addsuffix _vcs, $(AVAILABLE_TESTBENCHES))
