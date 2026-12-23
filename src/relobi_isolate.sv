@@ -245,6 +245,7 @@ module relobi_isolate_tmr_part #(
   } isolate_state_e;
 
   isolate_state_e isolate_state_d, isolate_state_q, isolate_state_q_voted;
+  logic [1:0]     isolate_state_q_voted_bits;
   cnt_t           in_flight_d, in_flight_q, in_flight_q_voted;
   logic [1:0] faults;
   assign fault_o = |faults;
@@ -323,9 +324,10 @@ module relobi_isolate_tmr_part #(
     .a_i        (isolate_state_q),
     .b_i        (alt_isolate_state_sync_i[0]),
     .c_i        (alt_isolate_state_sync_i[1]),
-    .majority_o (isolate_state_q_voted),
+    .majority_o (isolate_state_q_voted_bits),
     .fault_detected_o(faults[0])
   );
+  assign isolate_state_q_voted = isolate_state_e'(isolate_state_q_voted_bits);
   assign isolate_state_sync_o = isolate_state_q;
   bitwise_TMR_voter_fail #(
     .DataWidth( CounterWidth )
