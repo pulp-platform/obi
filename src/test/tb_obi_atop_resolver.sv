@@ -620,6 +620,54 @@ module tb_obi_atop_resolver;
       num_errors += 1;
     end
 
+    // LR, other core byte or half-word store to the same word, SC -> !exokay
+    /////////////////////////////////////////////////////////////////////////
+    for (int unsigned size = 1; size < DataWidth/8; size *= 2) begin
+      for (int unsigned offset = 0; offset < DataWidth/8; offset += size) begin
+        // The address points to the first byte that is stored, be selects the bytes of the word
+        automatic logic [DataWidth/8-1:0] be = ((1 << size) - 1) << offset;
+
+        assert (randomize(address));
+        address[cf_math_pkg::idx_width(DataWidth/8)-1:0] = '0;
+        assert (randomize(trans_id));
+        // Initialize address
+        obi_rand_managers[0].write(address, '1, '0, trans_id, a_optional, rdata, rid, err,
+                                   r_optional);
+
+        a_optional.atop = ATOPLR;
+        obi_rand_managers[0].read(address, trans_id, a_optional, rdata, rid, err, r_optional);
+
+        assert (r_optional.exokay == 1'b1) else begin
+          $warning("%t - LR did not return exokay", $realtime);
+          num_errors += 1;
+        end
+
+        assert (randomize(data));
+        a_optional.atop = ATOPNONE;
+        obi_rand_managers[1].write(address + offset, be, data, trans_id, a_optional, rdata, rid,
+                                   err, r_optional);
+
+        assert (randomize(data_2));
+        a_optional.atop = ATOPSC;
+        obi_rand_managers[0].write(address, '1, data_2, trans_id, a_optional, rdata, rid, err,
+                                   r_optional);
+
+        assert (r_optional.exokay == 1'b0) else begin
+          $warning("%t - SC with LR and injected store (be: 0b%b) returned exokay", $realtime, be);
+          num_errors += 1;
+        end
+
+        // Ensure SC did not store
+        a_optional.atop = ATOPNONE;
+        obi_rand_managers[0].read(address, trans_id, a_optional, rdata, rid, err, r_optional);
+        assert (rdata != data_2) else begin
+          $warning("%t - SC with LR and injected store (be: 0b%b) stored data 0x%x", $realtime, be,
+                   rdata);
+          num_errors += 1;
+        end
+      end
+    end
+
   endtask
 
 
