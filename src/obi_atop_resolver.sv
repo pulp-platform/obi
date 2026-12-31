@@ -201,6 +201,10 @@ module obi_atop_resolver
   // ----------------
 
   if (LrScEnable) begin : gen_lrsc
+    // The reservation set is one word of the memory. The address of a narrower store may point to
+    // any byte of this word.
+    localparam int unsigned WordOffset = $clog2(SbrPortObiCfg.DataWidth/8);
+
     // unique requester identifier, does not necessarily match core_id
     logic [SbrPortObiCfg.IdWidth-1:0] unique_requester_id;
 
@@ -254,7 +258,8 @@ module obi_atop_resolver
 
         // check whether another requester has made a write attempt
         if ((unique_requester_id != reservation_q.requester) &&
-            (sbr_port_req_i.a.addr == reservation_q.addr) &&
+            (sbr_port_req_i.a.addr[SbrPortObiCfg.AddrWidth-1:WordOffset] ==
+             reservation_q.addr[SbrPortObiCfg.AddrWidth-1:WordOffset]) &&
             (!((obi_atop_e'(sbr_port_req_i.a.a_optional.atop) inside {ATOPLR, ATOPSC}) ||
                !sbr_port_req_i.a.a_optional.atop[5]) || sbr_port_req_i.a.we)) begin
           reservation_d.valid = 1'b0;
